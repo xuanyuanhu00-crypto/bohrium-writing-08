@@ -79,6 +79,17 @@ def numeric_tokens(text):
     return toks
 
 
+def evidence_key(text):
+    """Keep each number in its original location within loosely matched prose."""
+    pieces = []
+    previous = 0
+    for match in NUMTOKEN.finditer(text):
+        pieces.extend((norm(text[previous:match.start()]), "|" + numeric_tokens(match[0])[0] + "|"))
+        previous = match.end()
+    pieces.append(norm(text[previous:]))
+    return "".join(pieces)
+
+
 def load_pages(pages_dir):
     store = {}
     if not os.path.isdir(pages_dir):
@@ -91,7 +102,7 @@ def load_pages(pages_dir):
             with open(os.path.join(pages_dir, fn), encoding="utf-8-sig") as f:
                 doc = json.load(f)
             store[sid] = {
-                p["page"]: {"norm": norm(p["text"]), "raw": p["text"]}
+                p["page"]: {"norm": norm(p["text"]), "key": evidence_key(p["text"])}
                 for p in doc.get("pages", [])
             }
         except (OSError, ValueError):
@@ -179,6 +190,11 @@ def main():
                 problems.append("L%d: anchor source %s has no pages json in %s"
                                 % (ln, sid, pages_dir))
                 continue
+            doc = pages[sid]
+            if p1 < 1 or p2 < p1 or p2 - p1 >= len(doc) or not all(pg in doc for pg in range(p1, p2 + 1)):
+                q_bad += 1
+                problems.append(f"L{ln}: page range p.{p1}-{p2} unavailable for {sid}")
+                continue
             if quote is None:
                 anchor_noquote += 1
                 continue
@@ -187,26 +203,13 @@ def main():
                 q_bad += 1
                 problems.append("L%d: quote too short to verify (<8 chars)" % ln)
                 continue
-            doc = pages[sid]
-            if p1 < 1 or p2 < p1 or p2 - p1 >= len(doc) or not all(pg in doc for pg in range(p1, p2 + 1)):
-                q_bad += 1
-                problems.append(f"L{ln}: page range p.{p1}-{p2} unavailable for {sid}")
-                continue
             if any(q in doc.get(pg, {}).get("norm", "") for pg in range(p1, p2 + 1)):
-                # Loose match found; now enforce numeric fidelity: every
-                # numeric token of the quote must appear identically (sign,
-                # decimal, comparator) somewhere on the cited page range.
-                src_tokens = set()
-                for pg in range(p1, p2 + 1):
-                    src_tokens.update(numeric_tokens(doc[pg]["raw"]))
-                bad_tokens = [t for t in dict.fromkeys(numeric_tokens(quote.group(1)))
-                              if t not in src_tokens]
-                if bad_tokens:
+                key = evidence_key(quote.group(1))
+                if not any(key in doc[pg]["key"] for pg in range(p1, p2 + 1)):
                     q_bad += 1
                     problems.append(
-                        "L%d: %s quote numeric mismatch on p.%d: token(s) %s "
-                        "not found verbatim (sign/decimal/comparator fidelity)"
-                        % (ln, sid, p1, bad_tokens))
+                        "L%d: %s quote numeric mismatch on p.%d within the cited passage "
+                        "(sign/decimal/comparator fidelity)" % (ln, sid, p1))
                     continue
                 q_ok += 1
                 verified_sources.add(sid)
