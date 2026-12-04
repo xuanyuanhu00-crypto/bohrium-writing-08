@@ -46,6 +46,56 @@ def test_correct_case_passes(tmp_path):
     assert rep["source_binding_checked"] is True
 
 
+def test_gap_with_same_verified_quote_is_rejected_only_if_scope_is_unbounded(tmp_path):
+    from pathlib import Path
+
+    paths = build_case(tmp_path, "correct")
+    manuscript = Path(paths["manuscript"])
+    original = manuscript.read_text(encoding="utf-8")
+    start = original.index("## 2 研究空白")
+    end = original.index("\n## ", start + 4)
+    gap = original[start:end]
+    changed = gap.replace("尚未", "尚无任何研究")
+    assert changed != gap
+    for clause, expected in (("尚无任何研究", 1), ("在所审文献中尚无任何研究", 0)):
+        manuscript.write_text(original[:start] + changed.replace("尚无任何研究", clause) + original[end:],
+                              encoding="utf-8")
+        proc, report = run_check(paths)
+        assert proc.returncode == expected, report
+    assert report["verified_anchors"] > 0
+
+
+def test_correct_quote_does_not_validate_a_wrong_manuscript_quantity(tmp_path):
+    from pathlib import Path
+
+    paths = build_case(tmp_path, "correct")
+    draft = Path(paths["manuscript"])
+    source = draft.read_text(encoding="utf-8")
+    draft.write_text(source.replace("显著降低空穴传输材料成本[2]", "将空穴传输材料成本降低 25.7%[2]"),
+                     encoding="utf-8")
+    proc, report = run_check(paths)
+    assert proc.returncode == 1
+    assert any("claim quantity '25.7%'" in issue for issue in report["violations"])
+    draft.write_text(source.replace("显著降低空穴传输材料成本[2]", "将空穴传输材料成本降低 40.0%[2]"),
+                     encoding="utf-8")
+    proc, report = run_check(paths)
+    assert proc.returncode == 0, report
+    assert report["claim_quantities_checked"] == 1
+
+
+def test_metadata_only_record_cannot_support_a_research_gap(tmp_path):
+    from pathlib import Path
+
+    paths = build_case(tmp_path, "correct")
+    draft = Path(paths["manuscript"])
+    source = draft.read_text(encoding="utf-8")
+    draft.write_text(source.replace("## 2 研究空白\n", "## 2 研究空白\n\n柔性器件尚未采用该方法[3]（题录级）。\n"),
+                     encoding="utf-8")
+    proc, report = run_check(paths)
+    assert proc.returncode == 1
+    assert any("gap claim needs verified full-text evidence" in issue for issue in report["violations"])
+
+
 def test_mis_hung_citation_fails(tmp_path):
     """引文找得到、页锚点也对得上，但挂错文献 -> 必须失败。"""
     proc, rep = run_check(build_case(tmp_path, "mis_hung"))

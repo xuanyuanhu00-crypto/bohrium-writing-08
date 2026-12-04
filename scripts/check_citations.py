@@ -30,6 +30,7 @@ Anchors [S3 p.5] and citation brackets [1] are distinguished by content:
 anchors carry a source id and 'p.', citations are digits only.
 """
 import argparse
+from decimal import Decimal
 import json
 import os
 import re
@@ -46,10 +47,10 @@ AUTHYEAR = re.compile(r"[（(]([A-Z][A-Za-z\-]+(?:\s+et\s+al\.?| 等)?)[,，]?\s
 CONTRIB = re.compile(r"\bC(\d{1,2})\b")
 GAP_HEAD = re.compile(r"研究空白|研究缺口|research gaps?", re.I)
 GAP_CLAIM = re.compile(
-    r"尚未|尚无|缺乏|缺少|仍未|未见|有待|尚不"
+    r"尚未|尚无|缺乏|缺少|仍未|未见|有待|尚不|无人研究|从未有研究|没有任何研究"
     r"|remains? (?:unresolved|open|unclear|unaddressed)"
     r"|lack(?:s|ing)?(?: of)?|few studies|no existing"
-    r"|not been (?:evaluated|addressed|studied)", re.I)
+    r"|not been (?:evaluated|addressed|studied)|\bno (?:prior )?(?:study|studies)\b|\bnever been studied\b", re.I)
 EVIDENCE_PTR = re.compile(
     r"\[S\d+\s+p\.\d|图\s*\d|表\s*\d|Fig(?:ure)?\.?\s*\d|Table\s*\d"
     r"|实验\s*\d|Experiment\s*\d", re.I)
@@ -66,6 +67,24 @@ def norm(s):
 NUMTOKEN = re.compile(
     r"(?:[<>=≤≥~≈]+\s*)?[+\-−–—]?\d+(?:,\d{3})*(?:\.\d+)?"
 )
+CLAIM_QUANTITY = re.compile(
+    r"(?<![A-Za-z\d.])(?P<op>[<>]=?|[≤≥≈~]|至少|至多|不超过|不低于|低于|高于|"
+    r"(?i:at least|at most|less than|greater than))?\s*"
+    r"(?P<value>[+\-−]?\d+(?:,\d{3})*(?:\.\d+)?)(?:\s*)"
+    r"(?P<unit>[%％‰]|(?i:percent)|MPa|GPa|kPa|mPa|Pa|°C|℃|mV|mg|kg|mm|cm|nm)(?![A-Za-z])"
+)
+CLAIM_OPERATORS = {"≤": "<=", "≥": ">=", "~": "≈", "至少": ">=", "不低于": ">=", "至多": "<=",
+                   "不超过": "<=", "低于": "<", "高于": ">", "at least": ">=", "at most": "<=",
+                   "less than": "<", "greater than": ">"}
+
+
+def claim_quantities(text):
+    for match in CLAIM_QUANTITY.finditer(text):
+        operator = (match["op"] or "").casefold()
+        unit = match["unit"]
+        canonical_unit = "°C" if unit == "℃" else ("%" if unit.casefold() in {"％", "percent"} else unit)
+        value = Decimal(match["value"].replace("−", "-").replace(",", ""))
+        yield (CLAIM_OPERATORS.get(operator, operator), value, canonical_unit), match[0].strip()
 
 
 def numeric_tokens(text):
@@ -173,10 +192,12 @@ def main():
                 bib_entries[number] = line.strip()
 
     # Bind each quotation to the following anchor and check the citations on that claim line.
-    q_ok = q_bad = anchor_noquote = 0
+    q_ok = q_bad = anchor_noquote = quantities_checked = 0
+    verified_by_line = {}
     for ln, line in body:
         quote = None
-        verified_sources = set()
+        verified_sources = {}
+        prose = ANCHOR.sub("", QUOTE.sub("", line))
         quotes = iter(QUOTE.finditer(line))
         next_quote = next(quotes, None)
         for am in ANCHOR.finditer(line):
@@ -212,7 +233,7 @@ def main():
                         "(sign/decimal/comparator fidelity)" % (ln, sid, p1))
                     continue
                 q_ok += 1
-                verified_sources.add(sid)
+                verified_sources.setdefault(sid, []).append(quote.group(1))
             else:
                 found = [pg for pg, t in doc.items() if q in t.get("norm", "")]
                 q_bad += 1
@@ -221,7 +242,9 @@ def main():
                                    ("MISMATCH on p.%s" % found) if found
                                    else "NOT FOUND in extracted text", p1))
         if source_map is not None:
-            for key in sorted(citation_keys(line)):
+            keys = citation_keys(prose)
+            cited_full_text = set()
+            for key in sorted(keys):
                 if key not in source_map:
                     problems.append(f"L{ln}: citation {key} has no source-map entry")
                 elif source_map[key] is None:
@@ -229,6 +252,16 @@ def main():
                         problems.append(f"L{ln}: citation {key} has only metadata; label it")
                 elif source_map[key] not in verified_sources:
                     problems.append(f"L{ln}: citation {key} needs a verified quotation from {source_map[key]}")
+                else:
+                    cited_full_text.add(source_map[key])
+            verified_by_line[ln] = cited_full_text or (set(verified_sources) if not keys else set())
+            if cited_full_text:
+                evidence_quantities = {value for sid in cited_full_text for excerpt in verified_sources[sid]
+                                       for value, _ in claim_quantities(excerpt)}
+                for value, raw in claim_quantities(AUTHYEAR.sub("", NUMCITE.sub("", prose))):
+                    quantities_checked += 1
+                    if value not in evidence_quantities:
+                        problems.append(f"L{ln}: claim quantity {raw!r} missing from verified quotations of cited sources")
     print("quote anchors verified: %d; problematic: %d; anchors without quote: %d"
           % (q_ok, q_bad, anchor_noquote))
 
@@ -236,6 +269,7 @@ def main():
     cited_nums = set()
     authyear = []
     for ln, line in body:
+        line = QUOTE.sub("", line)
         for m in NUMCITE.finditer(line):
             cited_nums.update(expand_numcite(m.group(1)))
         for m in AUTHYEAR.finditer(line):
@@ -309,11 +343,19 @@ def main():
             continue
         if not in_gap or not line.strip():
             continue
-        if GAP_CLAIM.search(line) and not (
-                NUMCITE.search(line) or ANCHOR.search(line)
-                or AUTHYEAR.search(line)):
+        if not GAP_CLAIM.search(QUOTE.sub("", line)):
+            continue
+        if not (NUMCITE.search(line) or ANCHOR.search(line) or AUTHYEAR.search(line)):
             problems.append(
                 "L%d: gap claim has no supporting citation" % ln)
+        elif source_map is not None and not verified_by_line.get(ln):
+            problems.append(f"L{ln}: gap claim needs verified full-text evidence")
+        if source_map is not None:
+            gap = ANCHOR.sub("", QUOTE.sub("", line))
+            blanket = re.search(r"无人研究|从未有研究|尚无任何研究|没有任何研究|\bno (?:prior )?(?:study|studies)\b|\bnever been studied\b", gap, re.I)
+            scoped = re.search(r"所审|所引|本次检索|检索范围|本综述覆盖|在这些研究中|\b(?:in|among|within) (?:the|these|our) (?:reviewed|cited|included|search)\b", gap, re.I)
+            if blanket and not scoped:
+                problems.append(f"L{ln}: categorical research gap needs an explicit reviewed scope")
 
     for p in problems:
         print("VIOLATION: " + p)
@@ -324,7 +366,8 @@ def main():
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps({"passed": not problems, "violations": problems, "notes": notes,
-                                           "verified_anchors": q_ok, "source_binding_checked": source_map is not None},
+                                           "verified_anchors": q_ok, "source_binding_checked": source_map is not None,
+                                           "claim_quantities_checked": quantities_checked},
                                           ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     sys.exit(1 if problems else 0)
 
