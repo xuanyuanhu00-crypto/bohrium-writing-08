@@ -48,8 +48,14 @@ description: 基于给定科研材料（论文 PDF、事实底稿、实验结果
 - 每条贡献以 `C1`、`C2`… 编号，填写 `assets/contribution-map.template.md`，与第 2 步证据池中的方法/图/表/实验一一对应。
 
 ### 6. 机检与修订
-运行：`python scripts/check_citations.py <manuscript.md> /app/work/pages [/app/work/bib]`
-- 检查：引用键 ↔ 参考文献条目一一对应；逐字引文在声称来源页内存在；贡献编号在稿件与对照表中成对出现；无引用的参考文献、无条目的引用、缺锚点的关键数值逐项列出。
+为核对稿保留每个论断的引用键、逐字引文和页锚点，每个待核对的论断单独一行。按实际来源建立 `/app/work/citation-sources.json`，格式如 `{"1":"S1","2":null,"wang 2022b":"S3"}`。`null` 仅表示题录可查，在核对稿标注「题录级」，不据此推出论文的具体结果。
+
+```bash
+python scripts/check_citations.py <核对稿.md> /app/work/pages /app/work/bib <贡献对照表.md> \
+  --source-map /app/work/citation-sources.json --report /app/work/citation-report.json
+```
+
+- 核对报告检查文献条目重号、引用和文献表的同步、引用键与引文所属来源（引文即使在语料中能找到、只要挂错文献即判失败）、引文所在页、贡献编号配对、贡献行的证据指针（本文图/表/实验或锚点）、空白行的来源标注，以及研究空白节的论断是否带支撑引用。引文逐字核验在宽松匹配（空白、连字符、大小写差异容忍）通过后再做数字保真检查：引文中的每个数字 token（含正负号、小数点、比较符，千分位可归一）必须在被引页范围内逐字出现，`-25` 写成 `+25`、`3.5` 写成 `35`、`<80%` 写成 `>80%` 均判失败。模型再按原句核对论断的条件、强度和适用边界。
 - 退出码非 0 → 逐项修复后重跑，直至通过或将无法修复项写入 `result.json` 的 `uncertainty`/`manual_confirm`。
 - 核验计数写入 `result.json` 的 `verification` 字段；机检未通过不得宣称"已核对"。
 
@@ -73,7 +79,7 @@ description: 基于给定科研材料（论文 PDF、事实底稿、实验结果
 
 - `scripts/extract_pages.py`：PDF 分页文本提取（pdftotext → pypdf 回退，仅标准库＋外部工具）。
 - `scripts/build_bib.py`：从提取文本中切出参考文献节，生成条目草稿供核对。
-- `scripts/check_citations.py`：引用—文献一一对应、引文逐字核验、贡献编号配对的机检。
+- `scripts/check_citations.py`：引用—文献一一对应、引文逐字核验（含正负号/小数点/比较符的数字保真检查）、贡献编号配对的机检。
 - `assets/`：稿件、证据映射、比较矩阵、贡献对照四个模板。
 - `references/`：分组维度、空白推导、引用格式、锚点语法、边缘情况、输出契约。
 - `examples/`：最小调用示例（示意输出，非正式测试结果）。

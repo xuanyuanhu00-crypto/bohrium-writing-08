@@ -7,32 +7,76 @@ Usage:
 Checks:
  1. Quote anchors: ｜引文："exact text" [S3 p.5]  -> quote must appear verbatim
     (whitespace/hyphen/case-normalized) on the cited page range of
-    <pages_dir>/S3.json produced by extract_pages.py.
+    <pages_dir>/S3.json produced by extract_pages.py. Additionally every
+    numeric token in the quote (number with optional sign, decimal point,
+    comparator, or thousands separator) must appear identically on the cited
+    page: a sign flip (-25 vs +25), a shifted decimal (3.5 vs 35), or a
+    flipped comparator (<80% vs >80%) is a violation even when the loose
+    normalized text matches.
  2. Numeric citations [1], [1,2], [1-3] <-> numbered bibliography entries in
     the manuscript's 参考文献/References section: every cited number has an
     entry and every entry is cited.
  3. Author-year citations (only when no numbered bibliography exists):
     "(Wang et al., 2023)" -> some bibliography line contains surname+year.
  4. Contribution IDs C1..Cn: if contribution-map.md is given, the ID sets in
-    manuscript and map must be identical.
+    manuscript and map must be identical; every contribution row must carry
+    an evidence pointer (figure/table/experiment of this study or an anchor),
+    and every gap row must name its supporting source ids.
+ 5. Gap support: inside a 研究空白/研究缺口/Research Gap section, a gap claim
+    (尚未/缺乏/remains/lacks/...) without any citation or anchor is a
+    violation -- gaps must be derivable from cited sources.
 Exit: 0 all checks pass; 1 violations found; 2 usage/io error.
 Anchors [S3 p.5] and citation brackets [1] are distinguished by content:
 anchors carry a source id and 'p.', citations are digits only.
 """
-import json, os, re, sys
+import argparse
+import json
+import os
+import re
+import sys
+from pathlib import Path
 
-QUOTE = re.compile(r"｜(?:引文|quote)：[\"“](.+?)[\"”]")
+QUOTE = re.compile(r"[｜|]\s*(?:引文|quote)\s*[:：]\s*[\"“](.+?)[\"”]")
 ANCHOR = re.compile(r"\[(S\d+)\s+p\.(\d+)(?:\s*[-–]\s*(\d+))?\]")
-NUMCITE = re.compile(r"\[(\d{1,3}(?:\s*[-–,]\s*\d{1,3})*)\]")
+NUMCITE = re.compile(r"\[(\d{1,3}(?:\s*[-–—,，]\s*\d{1,3})*)\](?!\(|:)")
 BIB_HEAD = re.compile(r"^#{1,6}\s*(参考文献|References|REFERENCES|Bibliography)\s*$", re.I)
 ANY_HEAD = re.compile(r"^#{1,6}\s+\S")
 BIB_NUM = re.compile(r"^\s*\[?(\d{1,3})[\]\.\)]\s+\S")
-AUTHYEAR = re.compile(r"[（(]([A-Z][A-Za-z\-]+(?:\s+et\s+al\.?| 等)?)[,，]?\s*((?:19|20)\d{2})[a-z]?[）)]")
+AUTHYEAR = re.compile(r"[（(]([A-Z][A-Za-z\-]+(?:\s+et\s+al\.?| 等)?)[,，]?\s*((?:19|20)\d{2}[a-z]?)[）)]")
 CONTRIB = re.compile(r"\bC(\d{1,2})\b")
+GAP_HEAD = re.compile(r"研究空白|研究缺口|research gaps?", re.I)
+GAP_CLAIM = re.compile(
+    r"尚未|尚无|缺乏|缺少|仍未|未见|有待|尚不"
+    r"|remains? (?:unresolved|open|unclear|unaddressed)"
+    r"|lack(?:s|ing)?(?: of)?|few studies|no existing"
+    r"|not been (?:evaluated|addressed|studied)", re.I)
+EVIDENCE_PTR = re.compile(
+    r"\[S\d+\s+p\.\d|图\s*\d|表\s*\d|Fig(?:ure)?\.?\s*\d|Table\s*\d"
+    r"|实验\s*\d|Experiment\s*\d", re.I)
 
 
 def norm(s):
     return re.sub(r"[^0-9a-z一-鿿]", "", s.lower())
+
+
+# Numeric token: optional comparator, optional sign, digits with optional
+# thousands separators and optional decimal part. Signs are kept so that a
+# quote dropping or flipping a minus/plus is caught; both ASCII and Unicode
+# minus/dash variants are accepted and canonicalized below.
+NUMTOKEN = re.compile(
+    r"(?:[<>=≤≥~≈]+\s*)?[+\-−–—]?\d+(?:,\d{3})*(?:\.\d+)?"
+)
+
+
+def numeric_tokens(text):
+    """Canonical numeric tokens of `text`, preserving sign/comparator/decimal."""
+    toks = []
+    for m in NUMTOKEN.finditer(text):
+        tok = re.sub(r"\s+", "", m.group(0))
+        tok = tok.replace("−", "-").replace("–", "-").replace("—", "-")
+        tok = tok.replace("≤", "<=").replace("≥", ">=").replace("~", "≈")
+        toks.append(tok.replace(",", ""))
+    return toks
 
 
 def load_pages(pages_dir):
@@ -46,7 +90,10 @@ def load_pages(pages_dir):
         try:
             with open(os.path.join(pages_dir, fn), encoding="utf-8-sig") as f:
                 doc = json.load(f)
-            store[sid] = {p["page"]: norm(p["text"]) for p in doc.get("pages", [])}
+            store[sid] = {
+                p["page"]: {"norm": norm(p["text"]), "raw": p["text"]}
+                for p in doc.get("pages", [])
+            }
         except (OSError, ValueError):
             pass
     return store
@@ -54,8 +101,8 @@ def load_pages(pages_dir):
 
 def expand_numcite(body):
     nums = set()
-    for part in re.split(r"\s*,\s*", body):
-        m = re.match(r"^(\d+)\s*[-–]\s*(\d+)$", part)
+    for part in re.split(r"\s*[,，]\s*", body):
+        m = re.match(r"^(\d+)\s*[-–—]\s*(\d+)$", part)
         if m:
             nums.update(range(int(m.group(1)), int(m.group(2)) + 1))
         elif part.strip().isdigit():
@@ -63,28 +110,68 @@ def expand_numcite(body):
     return nums
 
 
+def citation_keys(line):
+    keys = {str(n) for marker in NUMCITE.finditer(line) for n in expand_numcite(marker[1])}
+    keys.update(f"{m[1].split()[0].casefold()} {m[2].casefold()}" for m in AUTHYEAR.finditer(line))
+    return keys
+
+
 def main():
-    if len(sys.argv) < 3:
-        print(__doc__)
-        sys.exit(2)
-    ms_path, pages_dir = sys.argv[1], sys.argv[2]
-    bib_dir = sys.argv[3] if len(sys.argv) > 3 else None
-    cmap_path = sys.argv[4] if len(sys.argv) > 4 else None
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("manuscript")
+    parser.add_argument("pages_dir")
+    parser.add_argument("bib_dir", nargs="?", help="legacy path for the draft bibliography")
+    parser.add_argument("contribution_map", nargs="?")
+    parser.add_argument("--source-map", type=Path, help="citation keys mapped to source IDs or null for metadata-only")
+    parser.add_argument("--report", type=Path)
+    args = parser.parse_args()
+    ms_path, pages_dir, cmap_path = args.manuscript, args.pages_dir, args.contribution_map
     try:
-        with open(ms_path, encoding="utf-8") as f:
+        with open(ms_path, encoding="utf-8-sig") as f:
             lines = f.read().splitlines()
-    except OSError as e:
+        source_map = (json.loads(args.source_map.read_text(encoding="utf-8-sig"))
+                      if args.source_map else None)
+        if args.source_map and (not isinstance(source_map, dict) or any(
+                value is not None and (not isinstance(value, str) or not re.fullmatch(r"S\d+", value))
+                for value in source_map.values())):
+            raise ValueError("source map values must be S-number IDs or null")
+    except (OSError, ValueError) as e:
         print("ERROR: cannot read manuscript: %s" % e)
         sys.exit(2)
 
     problems, notes = [], []
     pages = load_pages(pages_dir)
 
-    # ---- 1. quote anchors ----
-    q_ok = q_bad = anchor_noquote = 0
+    bib_entries, bib_raw, body = {}, [], []
+    in_bib = False
     for ln, line in enumerate(lines, 1):
-        qm = QUOTE.search(line)
+        if BIB_HEAD.match(line):
+            in_bib = True
+            continue
+        if in_bib and ANY_HEAD.match(line):
+            in_bib = False
+        if not in_bib:
+            body.append((ln, line))
+        elif line.strip():
+            bib_raw.append(line.strip())
+            m = BIB_NUM.match(line)
+            if m:
+                number = int(m[1])
+                if number in bib_entries:
+                    problems.append(f"L{ln}: duplicate bibliography number [{number}]")
+                bib_entries[number] = line.strip()
+
+    # Bind each quotation to the following anchor and check the citations on that claim line.
+    q_ok = q_bad = anchor_noquote = 0
+    for ln, line in body:
+        quote = None
+        verified_sources = set()
+        quotes = iter(QUOTE.finditer(line))
+        next_quote = next(quotes, None)
         for am in ANCHOR.finditer(line):
+            while next_quote is not None and next_quote.end() <= am.start():
+                quote = next_quote
+                next_quote = next(quotes, None)
             sid, p1 = am.group(1), int(am.group(2))
             p2 = int(am.group(3) or p1)
             if sid not in pages:
@@ -92,54 +179,60 @@ def main():
                 problems.append("L%d: anchor source %s has no pages json in %s"
                                 % (ln, sid, pages_dir))
                 continue
-            if not qm:
+            if quote is None:
                 anchor_noquote += 1
                 continue
-            q = norm(qm.group(1))
+            q = norm(quote.group(1))
             if len(q) < 8:
                 q_bad += 1
                 problems.append("L%d: quote too short to verify (<8 chars)" % ln)
                 continue
             doc = pages[sid]
-            if p1 < 1 or p2 > max(doc) or p2 < p1:
+            if p1 < 1 or p2 < p1 or p2 - p1 >= len(doc) or not all(pg in doc for pg in range(p1, p2 + 1)):
                 q_bad += 1
-                problems.append("L%d: page range p.%d-%d outside %s (1-%d)"
-                                % (ln, p1, p2, sid, max(doc)))
+                problems.append(f"L{ln}: page range p.{p1}-{p2} unavailable for {sid}")
                 continue
-            if any(q in doc.get(pg, "") for pg in range(p1, p2 + 1)):
+            if any(q in doc.get(pg, {}).get("norm", "") for pg in range(p1, p2 + 1)):
+                # Loose match found; now enforce numeric fidelity: every
+                # numeric token of the quote must appear identically (sign,
+                # decimal, comparator) somewhere on the cited page range.
+                src_tokens = set()
+                for pg in range(p1, p2 + 1):
+                    src_tokens.update(numeric_tokens(doc[pg]["raw"]))
+                bad_tokens = [t for t in dict.fromkeys(numeric_tokens(quote.group(1)))
+                              if t not in src_tokens]
+                if bad_tokens:
+                    q_bad += 1
+                    problems.append(
+                        "L%d: %s quote numeric mismatch on p.%d: token(s) %s "
+                        "not found verbatim (sign/decimal/comparator fidelity)"
+                        % (ln, sid, p1, bad_tokens))
+                    continue
                 q_ok += 1
+                verified_sources.add(sid)
             else:
-                found = [pg for pg, t in doc.items() if q in t]
+                found = [pg for pg, t in doc.items() if q in t.get("norm", "")]
                 q_bad += 1
                 problems.append("L%d: %s quote %s (cited p.%d)"
                                 % (ln, sid,
                                    ("MISMATCH on p.%s" % found) if found
                                    else "NOT FOUND in extracted text", p1))
+        if source_map is not None:
+            for key in sorted(citation_keys(line)):
+                if key not in source_map:
+                    problems.append(f"L{ln}: citation {key} has no source-map entry")
+                elif source_map[key] is None:
+                    if "题录级" not in line and "metadata-only" not in line.casefold():
+                        problems.append(f"L{ln}: citation {key} has only metadata; label it")
+                elif source_map[key] not in verified_sources:
+                    problems.append(f"L{ln}: citation {key} needs a verified quotation from {source_map[key]}")
     print("quote anchors verified: %d; problematic: %d; anchors without quote: %d"
           % (q_ok, q_bad, anchor_noquote))
-
-    # ---- bibliography section ----
-    bib_entries = {}   # number -> line text
-    bib_raw = []       # all bib lines (for author-year mode)
-    in_bib = False
-    for line in lines:
-        if BIB_HEAD.match(line):
-            in_bib = True
-            continue
-        if in_bib and ANY_HEAD.match(line):
-            in_bib = False
-        if in_bib and line.strip():
-            bib_raw.append(line.strip())
-            m = BIB_NUM.match(line)
-            if m:
-                bib_entries[int(m.group(1))] = line.strip()
 
     # ---- 2/3. citation <-> bibliography ----
     cited_nums = set()
     authyear = []
-    for ln, line in enumerate(lines, 1):
-        if in_bib:
-            pass
+    for ln, line in body:
         for m in NUMCITE.finditer(line):
             cited_nums.update(expand_numcite(m.group(1)))
         for m in AUTHYEAR.finditer(line):
@@ -155,12 +248,12 @@ def main():
         print("numeric citations: %d distinct; bibliography entries: %d; "
               "missing entries: %d; uncited entries: %d"
               % (len(cited_nums), len(bib_entries), len(missing), len(uncited)))
-    elif bib_raw and authyear:
-        joined = norm(" ".join(bib_raw))
+    elif bib_raw and authyear and not cited_nums:
         ay_bad = 0
         for ln, surname, year in authyear:
-            key = norm(surname.split()[0]) + year
-            if key not in joined:
+            last_name = re.escape(surname.split()[0])
+            if not any(re.search(rf"\b{last_name}\b", entry, re.I)
+                       and re.search(rf"\b{re.escape(year)}\b", entry, re.I) for entry in bib_raw):
                 ay_bad += 1
                 problems.append("L%d: author-year citation (%s, %s) has no "
                                 "matching bibliography line" % (ln, surname, year))
@@ -171,12 +264,14 @@ def main():
             problems.append("citations present but no bibliography section found")
         print("no bibliography section detected; citation cross-check skipped")
 
-    # ---- 4. contribution IDs ----
-    ms_ids = {"C%s" % n for n in CONTRIB.findall("\n".join(lines))}
+    # ---- 4. contribution IDs + map evidence pointers / gap sources ----
+    ms_ids = {"C%s" % n for n in CONTRIB.findall("\n".join(line for _, line in body))}
     if cmap_path:
         try:
             with open(cmap_path, encoding="utf-8") as f:
-                cm_ids = {"C%s" % n for n in CONTRIB.findall(f.read())}
+                cmap_lines = f.read().splitlines()
+            cm_ids = {"C%s" % n for n in
+                      CONTRIB.findall("\n".join(cmap_lines))}
             only_ms = sorted(ms_ids - cm_ids)
             only_cm = sorted(cm_ids - ms_ids)
             for c in only_ms:
@@ -185,11 +280,37 @@ def main():
                 problems.append("contribution %s in map but not in manuscript" % c)
             print("contribution IDs: manuscript=%d map=%d mismatched=%d"
                   % (len(ms_ids), len(cm_ids), len(only_ms) + len(only_cm)))
+            for ln, line in enumerate(cmap_lines, 1):
+                crow = re.match(r"^\s*\|\s*(C\d{1,2})\b", line)
+                if crow and not EVIDENCE_PTR.search(line):
+                    problems.append(
+                        "contribution %s (map L%d) has no evidence pointer "
+                        "(figure/table/experiment of this study or anchor)"
+                        % (crow.group(1), ln))
+                grow = re.match(r"^\s*\|\s*(G\d{1,2})\b", line)
+                if grow and not re.search(r"\bS\d+\b", line):
+                    problems.append(
+                        "gap %s (map L%d) names no supporting source id (S?)"
+                        % (grow.group(1), ln))
         except OSError as e:
             problems.append("cannot read contribution map: %s" % e)
     else:
         print("contribution IDs in manuscript: %s (no map file given)"
               % (sorted(ms_ids) or "none"))
+
+    # ---- 5. gap claims must cite supporting sources ----
+    in_gap = False
+    for ln, line in body:
+        if ANY_HEAD.match(line):
+            in_gap = bool(GAP_HEAD.search(line))
+            continue
+        if not in_gap or not line.strip():
+            continue
+        if GAP_CLAIM.search(line) and not (
+                NUMCITE.search(line) or ANCHOR.search(line)
+                or AUTHYEAR.search(line)):
+            problems.append(
+                "L%d: gap claim has no supporting citation" % ln)
 
     for p in problems:
         print("VIOLATION: " + p)
@@ -197,6 +318,11 @@ def main():
         print("NOTE: " + n)
     print("RESULT: %s (%d violations, %d notes)"
           % ("PASS" if not problems else "FAIL", len(problems), len(notes)))
+    if args.report:
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        args.report.write_text(json.dumps({"passed": not problems, "violations": problems, "notes": notes,
+                                           "verified_anchors": q_ok, "source_binding_checked": source_map is not None},
+                                          ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     sys.exit(1 if problems else 0)
 
 
